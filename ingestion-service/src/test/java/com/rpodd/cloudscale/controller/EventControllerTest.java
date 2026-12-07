@@ -39,60 +39,99 @@ class EventControllerTest {
 
     @ParameterizedTest(name = "returns 400 for {0}")
     @MethodSource("invalidRequests")
-    void rejectsInvalidRequestsWithoutCallingEventService(String description, String requestBody)
-            throws Exception {
+    void returnsStructuredValidationErrorWithoutCallingEventService(
+            String description,
+            String requestBody,
+            String field,
+            String expectedFieldMessage) throws Exception {
         mockMvc.perform(post(EVENTS_URL)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(requestBody))
-                .andExpect(status().isBadRequest());
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("VALIDATION_FAILED"))
+                .andExpect(jsonPath("$.message").value("Request validation failed"))
+                .andExpect(jsonPath("$.path").value(EVENTS_URL))
+                .andExpect(jsonPath("$.timestamp").exists())
+                .andExpect(jsonPath("$.timestamp").isNotEmpty())
+                .andExpect(jsonPath("$.fieldErrors." + field).value(expectedFieldMessage));
 
         verifyNoInteractions(eventService);
     }
 
     static Stream<Arguments> invalidRequests() {
         return Stream.of(
-                Arguments.of("a missing payload (Java null)", "{\"eventType\":\"order.created\"}"),
+                Arguments.of("a missing payload (Java null)", "{\"eventType\":\"order.created\"}",
+                        "payload", "Payload is required"),
                 Arguments.of("a JSON null payload", """
                         {"eventType":"order.created","payload":null}
-                        """),
+                        """, "payload", "Payload must be a non-empty JSON object"),
                 Arguments.of("an empty object payload", """
                         {"eventType":"order.created","payload":{}}
-                        """),
+                        """, "payload", "Payload must be a non-empty JSON object"),
                 Arguments.of("an empty array payload", """
                         {"eventType":"order.created","payload":[]}
-                        """),
+                        """, "payload", "Payload must be a non-empty JSON object"),
                 Arguments.of("a non-empty array payload", """
                         {"eventType":"order.created","payload":[1]}
-                        """),
+                        """, "payload", "Payload must be a non-empty JSON object"),
                 Arguments.of("a string payload", """
                         {"eventType":"order.created","payload":"text"}
-                        """),
+                        """, "payload", "Payload must be a non-empty JSON object"),
                 Arguments.of("a numeric payload", """
                         {"eventType":"order.created","payload":42}
-                        """),
+                        """, "payload", "Payload must be a non-empty JSON object"),
                 Arguments.of("a boolean payload", """
                         {"eventType":"order.created","payload":true}
-                        """),
-                Arguments.of("a malformed JSON body", """
-                        {"eventType":"order.created","payload":{"orderId":}}
-                        """),
+                        """, "payload", "Payload must be a non-empty JSON object"),
                 Arguments.of("an event type longer than 100 characters",
-                        requestBody("a".repeat(101), "{\"orderId\":123}")),
+                        requestBody("a".repeat(101), "{\"orderId\":123}"),
+                        "eventType", "Event type cannot exceed 100 characters"),
                 Arguments.of("a blank event type", """
                         {"eventType":" ","payload":{"orderId":123}}
-                        """),
+                        """, "eventType", "Event type is required"),
                 Arguments.of("a missing event type", """
                         {"payload":{"orderId":123}}
-                        """),
-
+                        """, "eventType", "Event type is required"),
                 Arguments.of("an empty event type", """
                         {"eventType":"","payload":{"orderId":123}}
-                        """),
-
+                        """, "eventType", "Event type is required"),
                 Arguments.of("a null event type", """
                         {"eventType":null,"payload":{"orderId":123}}
-                        """)
+                        """, "eventType", "Event type is required")
         );
+    }
+
+    @Test
+    void returnsStructuredErrorForMalformedJsonWithoutCallingEventService() throws Exception {
+        mockMvc.perform(post(EVENTS_URL)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"eventType":"order.created","payload":{"orderId":}}
+                                """))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_REQUEST_BODY"))
+                .andExpect(jsonPath("$.message").value("Request body is missing or invalid"))
+                .andExpect(jsonPath("$.path").value(EVENTS_URL))
+                .andExpect(jsonPath("$.timestamp").exists())
+                .andExpect(jsonPath("$.timestamp").isNotEmpty())
+                .andExpect(jsonPath("$.fieldErrors").isEmpty());
+
+        verifyNoInteractions(eventService);
+    }
+
+    @Test
+    void returnsStructuredErrorForMissingRequestBodyWithoutCallingEventService() throws Exception {
+        mockMvc.perform(post(EVENTS_URL)
+                        .contentType(MediaType.APPLICATION_JSON))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_REQUEST_BODY"))
+                .andExpect(jsonPath("$.message").value("Request body is missing or invalid"))
+                .andExpect(jsonPath("$.path").value(EVENTS_URL))
+                .andExpect(jsonPath("$.timestamp").exists())
+                .andExpect(jsonPath("$.timestamp").isNotEmpty())
+                .andExpect(jsonPath("$.fieldErrors").isEmpty());
+
+        verifyNoInteractions(eventService);
     }
 
     @Test
@@ -134,7 +173,11 @@ class EventControllerTest {
                 .andExpect(jsonPath("$.id").value(eventId.toString()))
                 .andExpect(jsonPath("$.eventType").value(eventType))
                 .andExpect(jsonPath("$.status").value("RECEIVED"))
-                .andExpect(jsonPath("$.payload.orderId").value(123));
+                .andExpect(jsonPath("$.payload.orderId").value(123))
+                .andExpect(jsonPath("$.createdAt").isNotEmpty())
+                .andExpect(jsonPath("$.processedAt").hasJsonPath())
+                .andExpect(jsonPath("$.processedAt").value(
+                        org.hamcrest.Matchers.nullValue()));
 
         verify(eventService).ingestEvent(eventType, payload);
     }
