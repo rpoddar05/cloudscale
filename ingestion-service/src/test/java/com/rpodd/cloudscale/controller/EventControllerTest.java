@@ -2,6 +2,7 @@ package com.rpodd.cloudscale.controller;
 
 import com.rpodd.cloudscale.entity.Event;
 import com.rpodd.cloudscale.exception.EventNotFoundException;
+import com.rpodd.cloudscale.service.EventIngestionResult;
 import com.rpodd.cloudscale.service.EventService;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -31,6 +32,7 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 class EventControllerTest {
 
     private static final String EVENTS_URL = "/api/v1/events";
+    private static final String IDEMPOTENCY_KEY = "event-controller-test-key";
     private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
 
     @Autowired
@@ -47,9 +49,11 @@ class EventControllerTest {
             String field,
             String expectedFieldMessage) throws Exception {
         mockMvc.perform(post(EVENTS_URL)
+                        .header("Idempotency-Key", IDEMPOTENCY_KEY)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(requestBody))
                 .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.status").value(400))
                 .andExpect(jsonPath("$.code").value("VALIDATION_FAILED"))
                 .andExpect(jsonPath("$.message").value("Request validation failed"))
                 .andExpect(jsonPath("$.path").value(EVENTS_URL))
@@ -106,11 +110,13 @@ class EventControllerTest {
     @Test
     void returnsStructuredErrorForMalformedJsonWithoutCallingEventService() throws Exception {
         mockMvc.perform(post(EVENTS_URL)
+                        .header("Idempotency-Key", IDEMPOTENCY_KEY)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {"eventType":"order.created","payload":{"orderId":}}
                                 """))
                 .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.status").value(400))
                 .andExpect(jsonPath("$.code").value("INVALID_REQUEST_BODY"))
                 .andExpect(jsonPath("$.message").value("Request body is missing or invalid"))
                 .andExpect(jsonPath("$.path").value(EVENTS_URL))
@@ -124,8 +130,10 @@ class EventControllerTest {
     @Test
     void returnsStructuredErrorForMissingRequestBodyWithoutCallingEventService() throws Exception {
         mockMvc.perform(post(EVENTS_URL)
+                        .header("Idempotency-Key", IDEMPOTENCY_KEY)
                         .contentType(MediaType.APPLICATION_JSON))
                 .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.status").value(400))
                 .andExpect(jsonPath("$.code").value("INVALID_REQUEST_BODY"))
                 .andExpect(jsonPath("$.message").value("Request body is missing or invalid"))
                 .andExpect(jsonPath("$.path").value(EVENTS_URL))
@@ -164,11 +172,13 @@ class EventControllerTest {
             throws Exception {
         UUID eventId = UUID.randomUUID();
 
-        Event response = new Event(eventType, payload);
-        when(eventService.ingestEvent(eventType, payload)).thenReturn(response);
+        Event response = new Event(eventType, payload, IDEMPOTENCY_KEY);
+        when(eventService.ingestEvent(eventType, payload, IDEMPOTENCY_KEY))
+                .thenReturn(new EventIngestionResult(response, true));
 
         ReflectionTestUtils.setField(response, "id", eventId);
         mockMvc.perform(post(EVENTS_URL)
+                        .header("Idempotency-Key", IDEMPOTENCY_KEY)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(body))
                 .andExpect(status().isCreated())
@@ -181,7 +191,7 @@ class EventControllerTest {
                 .andExpect(jsonPath("$.processedAt").value(
                         org.hamcrest.Matchers.nullValue()));
 
-        verify(eventService).ingestEvent(eventType, payload);
+        verify(eventService).ingestEvent(eventType, payload, IDEMPOTENCY_KEY);
     }
 
     private static String requestBody(String eventType, String payload) {
@@ -198,7 +208,7 @@ class EventControllerTest {
         String eventType = "order.created";
         JsonNode payload = json("{\"orderId\":123}");
 
-        Event event = new Event(eventType, payload);
+        Event event = new Event(eventType, payload, IDEMPOTENCY_KEY);
         ReflectionTestUtils.setField(event, "id", eventId);
 
         when(eventService.getEventById(eventId)).thenReturn(event);
@@ -257,5 +267,71 @@ class EventControllerTest {
                         .value("Invalid parameter format"));
 
         verifyNoInteractions(eventService);
+    }
+
+    @Test
+    void returns400WhenIdempotencyKeyIsMissing() throws Exception {
+        mockMvc.perform(post(EVENTS_URL)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(requestBody("order.created", "{\"orderId\":123}")))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.status").value(400))
+                .andExpect(jsonPath("$.code")
+                        .value("MISSING_REQUEST_HEADER"))
+                .andExpect(jsonPath("$.message")
+                        .value("Required request header is missing"))
+                .andExpect(jsonPath("$.path").value(EVENTS_URL))
+                .andExpect(jsonPath("$.timestamp").isNotEmpty())
+                .andExpect(jsonPath("$.fieldErrors['Idempotency-Key']")
+                        .value("Header is required"));
+
+        verifyNoInteractions(eventService);
+    }
+
+    @ParameterizedTest(name = "returns 400 for {0}")
+    @MethodSource("invalidIdempotencyKeys")
+    void returns400ForInvalidIdempotencyKey(
+            String description,
+            String idempotencyKey,
+            String expectedMessage) throws Exception {
+
+        mockMvc.perform(post(EVENTS_URL)
+                        .header("Idempotency-Key", idempotencyKey)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(requestBody(
+                                "order.created",
+                                "{\"orderId\":123}"
+                        )))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.status").value(400))
+                .andExpect(jsonPath("$.code").value("VALIDATION_FAILED"))
+                .andExpect(jsonPath("$.message")
+                        .value("Request validation failed"))
+                .andExpect(jsonPath("$.path").value(EVENTS_URL))
+                .andExpect(jsonPath("$.timestamp").isNotEmpty())
+                .andExpect(jsonPath("$.fieldErrors['Idempotency-Key']")
+                        .value(expectedMessage));
+
+        verifyNoInteractions(eventService);
+    }
+
+    static Stream<Arguments> invalidIdempotencyKeys() {
+        return Stream.of(
+                Arguments.of(
+                        "an empty idempotency key",
+                        "",
+                        "Idempotency-Key is required"
+                ),
+                Arguments.of(
+                        "a whitespace-only idempotency key",
+                        "   ",
+                        "Idempotency-Key is required"
+                ),
+                Arguments.of(
+                        "an oversized idempotency key",
+                        "a".repeat(256),
+                        "Idempotency key cannot exceed 255 characters"
+                )
+        );
     }
 }

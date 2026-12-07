@@ -6,8 +6,12 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.web.bind.MethodArgumentNotValidException;
+import org.springframework.web.bind.MissingRequestHeaderException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
+import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.validation.method.ParameterErrors;
+import org.springframework.web.method.annotation.HandlerMethodValidationException;
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
 
 import java.time.OffsetDateTime;
@@ -23,8 +27,8 @@ public class GlobalExceptionHandler {
         Map<String, String> fieldErrors = new LinkedHashMap<>();
 
         ex.getBindingResult().getFieldErrors().forEach(error ->
-            fieldErrors.putIfAbsent(error.getField(),
-                    error.getDefaultMessage())
+                fieldErrors.putIfAbsent(error.getField(),
+                        error.getDefaultMessage())
 
         );
 
@@ -89,5 +93,99 @@ public class GlobalExceptionHandler {
         );
 
         return ResponseEntity.badRequest().body(response);
+    }
+
+    @ExceptionHandler(IdempotencyConflictException.class)
+    public ResponseEntity<ErrorResponse> handleIdempotencyConflict(
+            IdempotencyConflictException ex,
+            HttpServletRequest request) {
+
+        ErrorResponse response = new ErrorResponse(
+                OffsetDateTime.now(),
+                HttpStatus.CONFLICT.value(),
+                "IDEMPOTENCY_CONFLICT",
+                ex.getMessage(),
+                request.getRequestURI(),
+                Map.of()
+        );
+
+        return ResponseEntity.status(HttpStatus.CONFLICT)
+                .body(response);
+    }
+
+    @ExceptionHandler(MissingRequestHeaderException.class)
+    public ResponseEntity<ErrorResponse> handleMissingRequestHeader(
+            MissingRequestHeaderException ex,
+            HttpServletRequest request) {
+
+        ErrorResponse response = new ErrorResponse(
+                OffsetDateTime.now(),
+                HttpStatus.BAD_REQUEST.value(),
+                "MISSING_REQUEST_HEADER",
+                "Required request header is missing",
+                request.getRequestURI(),
+                Map.of(ex.getHeaderName(), "Header is required")
+        );
+
+        return ResponseEntity.badRequest().body(response);
+    }
+
+    @ExceptionHandler(HandlerMethodValidationException.class)
+    public ResponseEntity<ErrorResponse> handleMethodValidation(
+            HandlerMethodValidationException ex,
+            HttpServletRequest request) {
+
+        Map<String, String> fieldErrors = new LinkedHashMap<>();
+
+        ex.getParameterValidationResults().forEach(result -> {
+
+            // Handle DTO field validation errors
+            if (result instanceof ParameterErrors errors) {
+
+                errors.getFieldErrors().forEach(error ->
+                        fieldErrors.putIfAbsent(
+                                error.getField(),
+                                error.getDefaultMessage()
+                        )
+                );
+
+                return;
+            }
+
+            // Case 2: Direct method parameter validation
+            // Idempotency-Key validation is handled here.
+
+            String parameterName =
+                    result.getMethodParameter().getParameterName();
+
+            RequestHeader header = result.getMethodParameter()
+                    .getParameterAnnotation(RequestHeader.class);
+
+            if (header != null && !header.value().isBlank()) {
+                parameterName = header.value();
+            }
+
+            String field = parameterName != null
+                    ? parameterName
+                    : "parameter";
+
+            result.getResolvableErrors().forEach(error ->
+                    fieldErrors.putIfAbsent(
+                            field,
+                            error.getDefaultMessage()
+                    )
+            );
+        });
+
+        ErrorResponse response = new ErrorResponse(
+                OffsetDateTime.now(),
+                ex.getStatusCode().value(),
+                "VALIDATION_FAILED",
+                "Request validation failed",
+                request.getRequestURI(),
+                fieldErrors
+        );
+
+        return ResponseEntity.status(ex.getStatusCode()).body(response);
     }
 }

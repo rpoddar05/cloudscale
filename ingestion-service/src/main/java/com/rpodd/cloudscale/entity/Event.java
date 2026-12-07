@@ -31,13 +31,17 @@ public class Event {
     @Column(name = "processed_at")
     private OffsetDateTime processedAt;
 
+    @Column(name = "idempotency_key", length = 255)
+    private String idempotencyKey;
+
     protected Event() {
         // Required by JPA
     }
 
-    public Event(String eventType, JsonNode payload) {
+    public Event(String eventType, JsonNode payload, String idempotencyKey) {
         this.eventType = eventType;
         this.payload = payload;
+        this.idempotencyKey = idempotencyKey;
         this.status = "RECEIVED";
         this.createdAt = OffsetDateTime.now();
     }
@@ -82,4 +86,7 @@ public class Event {
         this.eventType = eventType;
     }
 
+    public String getIdempotencyKey() {
+        return idempotencyKey;
+    }
 }
