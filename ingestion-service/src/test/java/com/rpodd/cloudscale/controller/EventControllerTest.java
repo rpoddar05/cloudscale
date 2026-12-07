@@ -1,6 +1,7 @@
 package com.rpodd.cloudscale.controller;
 
 import com.rpodd.cloudscale.entity.Event;
+import com.rpodd.cloudscale.exception.EventNotFoundException;
 import com.rpodd.cloudscale.service.EventService;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -24,6 +25,7 @@ import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 
 @WebMvcTest(EventController.class)
 class EventControllerTest {
@@ -188,5 +190,72 @@ class EventControllerTest {
 
     private static JsonNode json(String value) {
         return OBJECT_MAPPER.readTree(value);
+    }
+
+    @Test
+    void getEventById_returnsEvent() throws Exception {
+        UUID eventId = UUID.randomUUID();
+        String eventType = "order.created";
+        JsonNode payload = json("{\"orderId\":123}");
+
+        Event event = new Event(eventType, payload);
+        ReflectionTestUtils.setField(event, "id", eventId);
+
+        when(eventService.getEventById(eventId)).thenReturn(event);
+
+        mockMvc.perform(get(EVENTS_URL + "/" + eventId))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.id").value(eventId.toString()))
+                .andExpect(jsonPath("$.eventType").value(eventType))
+                .andExpect(jsonPath("$.status").value("RECEIVED"))
+                .andExpect(jsonPath("$.payload.orderId").value(123))
+                .andExpect(jsonPath("$.createdAt").isNotEmpty())
+                .andExpect(jsonPath("$.processedAt").hasJsonPath())
+                .andExpect(jsonPath("$.processedAt").value(
+                        org.hamcrest.Matchers.nullValue()));
+
+        verify(eventService).getEventById(eventId);
+    }
+
+    @Test
+    void getEventById_returns404WhenEventDoesNotExist()
+            throws Exception {
+
+        UUID eventId = UUID.randomUUID();
+
+        when(eventService.getEventById(eventId))
+                .thenThrow(new EventNotFoundException(eventId));
+
+        mockMvc.perform(get(EVENTS_URL + "/{eventId}", eventId))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.status").value(404))
+                .andExpect(jsonPath("$.code").value("EVENT_NOT_FOUND"))
+                .andExpect(jsonPath("$.message")
+                        .value("Event not found with ID: " + eventId))
+                .andExpect(jsonPath("$.path")
+                        .value(EVENTS_URL + "/" + eventId))
+                .andExpect(jsonPath("$.timestamp").isNotEmpty())
+                .andExpect(jsonPath("$.fieldErrors").isEmpty());
+
+        verify(eventService).getEventById(eventId);
+    }
+
+    @Test
+    void getEventById_returns400ForInvalidUuid()
+            throws Exception {
+
+        mockMvc.perform(get(EVENTS_URL + "/{eventId}", "abc123"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.status").value(400))
+                .andExpect(jsonPath("$.code").value("INVALID_PARAMETER"))
+                .andExpect(jsonPath("$.message")
+                        .value("Invalid value for parameter: eventId"))
+                .andExpect(jsonPath("$.path")
+                        .value(EVENTS_URL + "/abc123"))
+                .andExpect(jsonPath("$.timestamp").isNotEmpty())
+                .andExpect(jsonPath("$.fieldErrors.eventId")
+                        .value("Invalid parameter format"));
+
+        verifyNoInteractions(eventService);
     }
 }
