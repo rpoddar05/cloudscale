@@ -1,6 +1,7 @@
 package com.rpodd.cloudscale.controller;
 
 import com.rpodd.cloudscale.dto.EventRequest;
+import com.rpodd.cloudscale.dto.EventResponse;
 import com.rpodd.cloudscale.entity.Event;
 import com.rpodd.cloudscale.service.EventService;
 import jakarta.validation.Valid;
@@ -22,12 +23,12 @@ public class EventController {
     }
 
     @PostMapping
-    public ResponseEntity<Event> createEvent(@Valid @RequestBody EventRequest request) {
+    public ResponseEntity<EventResponse> createEvent(@Valid @RequestBody EventRequest request) {
 
         Event event = eventService.ingestEvent(request.eventType(), request.payload());
 
         return ResponseEntity
                 .status(HttpStatus.CREATED)
-                .body(event);
+                .body(EventResponse.from(event));
     }
 }

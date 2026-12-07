@@ -10,10 +10,12 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.webmvc.test.autoconfigure.WebMvcTest;
 import org.springframework.http.MediaType;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.test.web.servlet.MockMvc;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
+import java.util.UUID;
 import java.util.stream.Stream;
 
 import static org.mockito.Mockito.verify;
@@ -119,13 +121,17 @@ class EventControllerTest {
 
     private void assertAcceptedRequest(String eventType, String body, JsonNode payload)
             throws Exception {
+        UUID eventId = UUID.randomUUID();
+
         Event response = new Event(eventType, payload);
         when(eventService.ingestEvent(eventType, payload)).thenReturn(response);
 
+        ReflectionTestUtils.setField(response, "id", eventId);
         mockMvc.perform(post(EVENTS_URL)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(body))
                 .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.id").value(eventId.toString()))
                 .andExpect(jsonPath("$.eventType").value(eventType))
                 .andExpect(jsonPath("$.status").value("RECEIVED"))
                 .andExpect(jsonPath("$.payload.orderId").value(123));
