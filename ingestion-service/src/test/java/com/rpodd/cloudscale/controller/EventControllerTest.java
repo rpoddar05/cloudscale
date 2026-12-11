@@ -27,6 +27,7 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import com.rpodd.cloudscale.exception.IdempotencyConflictException;
 
 @WebMvcTest(EventController.class)
 class EventControllerTest {
@@ -333,5 +334,94 @@ class EventControllerTest {
                         "Idempotency key cannot exceed 255 characters"
                 )
         );
+    }
+
+    @Test
+    void acceptsIdempotencyKeyAt255CharacterLimit() throws Exception {
+
+        String idempotencyKey = "a".repeat(255);
+        String eventType = "order.created";
+        JsonNode payload = json("{\"orderId\":123}");
+
+        UUID eventId = UUID.randomUUID();
+
+        Event event = new Event(eventType, payload, idempotencyKey);
+        ReflectionTestUtils.setField(event, "id", eventId);
+        when(eventService.ingestEvent(eventType, payload, idempotencyKey))
+                .thenReturn(new EventIngestionResult(event, true));
+
+        mockMvc.perform(post(EVENTS_URL)
+                        .header("Idempotency-Key", idempotencyKey)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(requestBody(eventType, "{\"orderId\":123}")))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.id").value(eventId.toString()))
+                .andExpect(jsonPath("$.eventType").value(eventType))
+                .andExpect(jsonPath("$.status").value("RECEIVED"));
+
+        verify(eventService).ingestEvent(eventType, payload, idempotencyKey);
+    }
+
+    @Test
+    void returns200ForIdempotentRetry() throws Exception {
+        String eventType = "order.created";
+        JsonNode payload = json("{\"orderId\":123}");
+
+        UUID eventId = UUID.randomUUID();
+
+        Event event = new Event(eventType, payload, IDEMPOTENCY_KEY);
+        ReflectionTestUtils.setField(event, "id", eventId);
+
+        when(eventService.ingestEvent(eventType, payload, IDEMPOTENCY_KEY))
+                .thenReturn(new EventIngestionResult(event, false));
+
+        mockMvc.perform(post(EVENTS_URL)
+                        .header("Idempotency-Key", IDEMPOTENCY_KEY)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(requestBody(eventType, "{\"orderId\":123}")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.id").value(eventId.toString()))
+                .andExpect(jsonPath("$.eventType").value(eventType))
+                .andExpect(jsonPath("$.status").value("RECEIVED"))
+                .andExpect(jsonPath("$.payload.orderId").value(123))
+                .andExpect(jsonPath("$.createdAt").isNotEmpty())
+                .andExpect(jsonPath("$.processedAt").hasJsonPath())
+                .andExpect(jsonPath("$.processedAt").value(
+                        org.hamcrest.Matchers.nullValue()));
+
+
+        verify(eventService).ingestEvent(eventType, payload, IDEMPOTENCY_KEY);
+    }
+
+    @Test
+    void returns409ForIdempotencyConflict() throws Exception {
+
+        String eventType = "order.created";
+        JsonNode payload = json("{\"orderId\":456}");
+
+        IdempotencyConflictException exception =
+                new IdempotencyConflictException(IDEMPOTENCY_KEY);
+
+        when(eventService.ingestEvent(
+                eventType, payload, IDEMPOTENCY_KEY))
+                .thenThrow(exception);
+
+        mockMvc.perform(post(EVENTS_URL)
+                        .header("Idempotency-Key", IDEMPOTENCY_KEY)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(requestBody(
+                                eventType, "{\"orderId\":456}")))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.status").value(409))
+                .andExpect(jsonPath("$.code")
+                        .value("IDEMPOTENCY_CONFLICT"))
+                .andExpect(jsonPath("$.message")
+                        .value(exception.getMessage()))
+                .andExpect(jsonPath("$.path").value(EVENTS_URL))
+                .andExpect(jsonPath("$.timestamp").isNotEmpty())
+                .andExpect(jsonPath("$.fieldErrors").isEmpty());
+
+        verify(eventService).ingestEvent(
+                eventType, payload, IDEMPOTENCY_KEY);
     }
 }

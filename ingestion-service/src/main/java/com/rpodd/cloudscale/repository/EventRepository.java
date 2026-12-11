@@ -37,4 +37,17 @@ public interface EventRepository extends JpaRepository<Event, UUID> {
     );
 
     Optional<Event> findByIdempotencyKey(String idempotencyKey);
+
+    @Query(value = """
+        SELECT EXISTS (
+            SELECT 1
+            FROM events
+            WHERE idempotency_key = :idempotencyKey
+              AND payload = CAST(:payload AS jsonb)
+        )
+        """, nativeQuery = true)
+    boolean hasMatchingPayload(
+            @Param("idempotencyKey") String idempotencyKey,
+            @Param("payload") String payload
+    );
 }

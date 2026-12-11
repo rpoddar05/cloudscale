@@ -42,10 +42,8 @@ public class EventService {
             return new EventIngestionResult(event, true);
         }
 
-        boolean sameEventType = event.getEventType().equals(eventType);
-        boolean samePayload = event.getPayload().equals(payload);
-
-        if (!sameEventType || !samePayload) {
+        if (!event.getEventType().equals(eventType)
+                || !eventRepository.hasMatchingPayload(idempotencyKey, payload.toString())) {
             throw new IdempotencyConflictException(idempotencyKey);
         }
 
