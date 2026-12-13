@@ -11,3 +11,11 @@ spring:
     hibernate:
       ddl-auto: validate
     open-in-view: false
+    properties:
+      hibernate:
+        type:
+          json_format_mapper: jackson3
+
+logging:
+  level:
+    org.hibernate.SQL: DEBUG
