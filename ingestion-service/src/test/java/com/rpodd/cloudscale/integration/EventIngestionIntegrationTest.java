@@ -1,7 +1,10 @@
 package com.rpodd.cloudscale.integration;
 
+import com.rpodd.cloudscale.entity.OutboxEvent;
+import com.rpodd.cloudscale.entity.OutboxEventStatus;
 import com.rpodd.cloudscale.exception.IdempotencyConflictException;
 import com.rpodd.cloudscale.repository.EventRepository;
+import com.rpodd.cloudscale.repository.OutboxEventRepository;
 import com.rpodd.cloudscale.service.EventIngestionResult;
 import com.rpodd.cloudscale.service.EventService;
 import org.junit.jupiter.api.BeforeEach;
@@ -9,11 +12,15 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
+import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.postgresql.PostgreSQLContainer;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
+
+import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -43,9 +50,16 @@ class EventIngestionIntegrationTest {
     @Autowired
     private EventRepository eventRepository;
 
+    @Autowired
+    private OutboxEventRepository outboxEventRepository;
+
+    @Autowired
+    private JdbcTemplate jdbcTemplate;
+
     @BeforeEach
     void cleanDatabase() {
-        eventRepository.deleteAllInBatch(); //It clears previous test data so one test doesn't affect another.
+        outboxEventRepository.deleteAllInBatch();
+        eventRepository.deleteAllInBatch();
     }
 
     @Test
@@ -72,6 +86,13 @@ class EventIngestionIntegrationTest {
         assertEquals(IDEMPOTENCY_KEY,
                 persistedEvent.getIdempotencyKey());
         assertEquals(payload, persistedEvent.getPayload());
+
+        assertEquals(1L, outboxEventRepository.count());
+
+        assertPersistedOutbox(
+                result.event().getId(),
+                EVENT_TYPE,
+                payload);
     }
 
     @Test
@@ -94,6 +115,13 @@ class EventIngestionIntegrationTest {
                 retry.event().getId());
 
         assertEquals(1L, eventRepository.count());
+
+        assertEquals(1L, outboxEventRepository.count());
+
+        assertPersistedOutbox(
+                first.event().getId(),
+                EVENT_TYPE,
+                payload);
     }
 
     @Test
@@ -115,6 +143,17 @@ class EventIngestionIntegrationTest {
         );
 
         assertEquals(1L, eventRepository.count());
+
+        assertEquals(1L, outboxEventRepository.count());
+
+        var persistedEvent = eventRepository
+                .findByIdempotencyKey(IDEMPOTENCY_KEY)
+                .orElseThrow();
+
+        assertPersistedOutbox(
+                persistedEvent.getId(),
+                EVENT_TYPE,
+                payload);
     }
 
     @Test
@@ -146,6 +185,13 @@ class EventIngestionIntegrationTest {
                 .orElseThrow();
 
         assertEquals(originalPayload, persistedEvent.getPayload());
+
+        assertEquals(1L, outboxEventRepository.count());
+
+        assertPersistedOutbox(
+                first.event().getId(),
+                EVENT_TYPE,
+                originalPayload);
     }
 
     @Test
@@ -171,6 +217,13 @@ class EventIngestionIntegrationTest {
                 retry.event().getId());
 
         assertEquals(1L, eventRepository.count());
+
+        assertEquals(1L, outboxEventRepository.count());
+
+        assertPersistedOutbox(
+                first.event().getId(),
+                EVENT_TYPE,
+                originalPayload);
     }
 
     @Test
@@ -193,6 +246,18 @@ class EventIngestionIntegrationTest {
                 second.event().getId());
 
         assertEquals(2L, eventRepository.count());
+
+        assertEquals(2L, outboxEventRepository.count());
+
+        assertPersistedOutbox(
+                first.event().getId(),
+                EVENT_TYPE,
+                payload);
+
+        assertPersistedOutbox(
+                second.event().getId(),
+                EVENT_TYPE,
+                payload);
     }
 
     @Test
@@ -216,6 +281,13 @@ class EventIngestionIntegrationTest {
         assertEquals(first.event().getId(), retry.event().getId());
 
         assertEquals(1, eventRepository.count());
+
+        assertEquals(1L, outboxEventRepository.count());
+
+        assertPersistedOutbox(
+                first.event().getId(),
+                EVENT_TYPE,
+                originalPayload);
     }
 
     @Test
@@ -281,12 +353,197 @@ class EventIngestionIntegrationTest {
             // Only one row should exist.
             assertEquals(1L, eventRepository.count());
 
+            assertEquals(1L, outboxEventRepository.count());
+
+            assertPersistedOutbox(
+                    first.event().getId(),
+                    EVENT_TYPE,
+                    payload);
+
         } finally {
             executor.shutdownNow();
         }
     }
 
+    @Test
+    void rollsBackEventWhenOutboxPersistenceFails() {
+
+        JsonNode payload = json("""
+            {"orderId":123}
+            """);
+
+        // Introduce a temporary database constraint
+        // that rejects our outbox event type.
+        jdbcTemplate.execute("""
+            ALTER TABLE outbox_events
+            ADD CONSTRAINT chk_test_outbox_failure
+            CHECK (event_type <> 'order.created')
+            """);
+
+        try {
+
+            assertThrows(
+                    DataIntegrityViolationException.class,
+                    () -> eventService.ingestEvent(
+                            EVENT_TYPE,
+                            payload,
+                            IDEMPOTENCY_KEY)
+            );
+
+            // Neither record should have been committed.
+            assertEquals(0L, eventRepository.count());
+            assertEquals(0L, outboxEventRepository.count());
+
+            assertTrue(eventRepository
+                    .findByIdempotencyKey(IDEMPOTENCY_KEY)
+                    .isEmpty());
+
+        } finally {
+
+            // Restore the original database schema.
+            jdbcTemplate.execute("""
+                ALTER TABLE outbox_events
+                DROP CONSTRAINT IF EXISTS chk_test_outbox_failure
+                """);
+        }
+
+        // Verify that the client can safely retry
+        // after the database issue is resolved.
+        EventIngestionResult retry = eventService.ingestEvent(
+                EVENT_TYPE,
+                payload,
+                IDEMPOTENCY_KEY);
+
+        assertTrue(retry.created());
+
+        assertEquals(1L, eventRepository.count());
+        assertEquals(1L, outboxEventRepository.count());
+
+        assertPersistedOutbox(
+                retry.event().getId(),
+                EVENT_TYPE,
+                payload);
+    }
+
+    @Test
+    void concurrentConflictingRequestsCreateOnlyOneEventAndOutbox()
+            throws Exception {
+
+        JsonNode firstPayload = json("""
+            {"orderId":123}
+            """);
+
+        JsonNode secondPayload = json("""
+            {"orderId":456}
+            """);
+
+        CountDownLatch ready = new CountDownLatch(2);
+        CountDownLatch start = new CountDownLatch(1);
+
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+
+        try {
+
+            Future<Boolean> firstRequest = executor.submit(
+                    () -> ingestConcurrentRequest(
+                            firstPayload, ready, start));
+
+            Future<Boolean> secondRequest = executor.submit(
+                    () -> ingestConcurrentRequest(
+                            secondPayload, ready, start));
+
+            assertTrue(ready.await(5, TimeUnit.SECONDS));
+
+            start.countDown();
+
+            boolean firstSucceeded =
+                    firstRequest.get(15, TimeUnit.SECONDS);
+
+            boolean secondSucceeded =
+                    secondRequest.get(15, TimeUnit.SECONDS);
+
+            // Exactly one request succeeds.
+            assertNotEquals(firstSucceeded, secondSucceeded);
+
+            assertEquals(1L, eventRepository.count());
+            assertEquals(1L, outboxEventRepository.count());
+
+            var persistedEvent = eventRepository
+                    .findByIdempotencyKey(IDEMPOTENCY_KEY)
+                    .orElseThrow();
+
+            JsonNode winningPayload = firstSucceeded
+                    ? firstPayload
+                    : secondPayload;
+
+            assertEquals(
+                    winningPayload,
+                    persistedEvent.getPayload());
+
+            assertPersistedOutbox(
+                    persistedEvent.getId(),
+                    EVENT_TYPE,
+                    winningPayload);
+
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    private boolean ingestConcurrentRequest(
+            JsonNode payload,
+            CountDownLatch ready,
+            CountDownLatch start) throws InterruptedException {
+
+        ready.countDown();
+
+        if (!start.await(5, TimeUnit.SECONDS)) {
+            throw new IllegalStateException(
+                    "Timed out waiting to start request");
+        }
+
+        try {
+
+            EventIngestionResult result = eventService.ingestEvent(
+                    EVENT_TYPE,
+                    payload,
+                    IDEMPOTENCY_KEY);
+
+            assertTrue(result.created());
+
+            return true;
+
+        } catch (IdempotencyConflictException exception) {
+
+            return false;
+        }
+    }
+
     private static JsonNode json(String value) {
         return OBJECT_MAPPER.readTree(value);
+    }
+
+    //helper method to assert that an OutboxEvent has been persisted correctly
+    private void assertPersistedOutbox(
+            UUID eventId,
+            String eventType,
+            JsonNode payload) {
+
+        OutboxEvent outboxEvent = outboxEventRepository
+                .findByEventId(eventId)
+                .orElseThrow();
+
+        assertAll(
+                () -> assertNotNull(outboxEvent.getId()),
+                () -> assertEquals(eventId, outboxEvent.getEventId()),
+                () -> assertEquals(eventType, outboxEvent.getEventType()),
+                () -> assertEquals(payload, outboxEvent.getPayload()),
+                () -> assertEquals(
+                        OutboxEventStatus.PENDING,
+                        outboxEvent.getStatus()),
+                () -> assertNotNull(outboxEvent.getCreatedAt()),
+                () -> assertNull(outboxEvent.getPublishedAt()),
+                () -> assertEquals(0, outboxEvent.getRetryCount())
+        );
     }
 }

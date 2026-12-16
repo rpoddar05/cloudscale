@@ -2,16 +2,21 @@
 package com.rpodd.cloudscale.service;
 
 import com.rpodd.cloudscale.entity.Event;
+import com.rpodd.cloudscale.entity.OutboxEvent;
+import com.rpodd.cloudscale.entity.OutboxEventStatus;
 import com.rpodd.cloudscale.exception.EventNotFoundException;
 import com.rpodd.cloudscale.exception.IdempotencyConflictException;
 import com.rpodd.cloudscale.repository.EventRepository;
+import com.rpodd.cloudscale.repository.OutboxEventRepository;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.dao.DataIntegrityViolationException;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
@@ -34,6 +39,9 @@ class EventServiceTest {
 
     @Mock
     private EventRepository eventRepository;
+
+    @Mock
+    private OutboxEventRepository outboxEventRepository;
 
     @InjectMocks
     private EventService eventService;
@@ -61,8 +69,30 @@ class EventServiceTest {
         assertSame(event, result.event());
 
         verifyIngestionInteractions(EVENT_TYPE, payload);
+
         verify(eventRepository, never())
                 .hasMatchingPayload(anyString(), anyString());
+
+        // Verify outbox creation
+        ArgumentCaptor<OutboxEvent> captor =
+                ArgumentCaptor.forClass(OutboxEvent.class);
+
+        verify(outboxEventRepository, times(1))
+                .save(captor.capture());
+
+        OutboxEvent outboxEvent = captor.getValue();
+
+        assertAll(
+                () -> assertNotNull(outboxEvent.getId()),
+                () -> assertEquals(event.getId(), outboxEvent.getEventId()),
+                () -> assertEquals(EVENT_TYPE, outboxEvent.getEventType()),
+                () -> assertEquals(payload, outboxEvent.getPayload()),
+                () -> assertEquals(OutboxEventStatus.PENDING,
+                        outboxEvent.getStatus()),
+                () -> assertNotNull(outboxEvent.getCreatedAt()),
+                () -> assertNull(outboxEvent.getPublishedAt()),
+                () -> assertEquals(0, outboxEvent.getRetryCount())
+        );
     }
 
     @Test
@@ -95,6 +125,7 @@ class EventServiceTest {
         verifyIngestionInteractions(EVENT_TYPE, payload);
         verify(eventRepository).hasMatchingPayload(
                 IDEMPOTENCY_KEY, payload.toString());
+        verifyNoInteractions(outboxEventRepository);
     }
 
     @Test
@@ -124,6 +155,7 @@ class EventServiceTest {
         // Event type mismatch short-circuits the payload comparison.
         verify(eventRepository, never())
                 .hasMatchingPayload(anyString(), anyString());
+        verifyNoInteractions(outboxEventRepository);
     }
 
     @Test
@@ -155,6 +187,7 @@ class EventServiceTest {
         verifyIngestionInteractions(EVENT_TYPE, incomingPayload);
         verify(eventRepository).hasMatchingPayload(
                 IDEMPOTENCY_KEY, incomingPayload.toString());
+        verifyNoInteractions(outboxEventRepository);
     }
 
     @Test
@@ -192,6 +225,7 @@ class EventServiceTest {
         verifyIngestionInteractions(EVENT_TYPE, incomingPayload);
         verify(eventRepository).hasMatchingPayload(
                 IDEMPOTENCY_KEY, incomingPayload.toString());
+        verifyNoInteractions(outboxEventRepository);
     }
 
     @Test
@@ -229,6 +263,7 @@ class EventServiceTest {
         verifyIngestionInteractions(EVENT_TYPE, retryPayload);
         verify(eventRepository).hasMatchingPayload(
                 IDEMPOTENCY_KEY, retryPayload.toString());
+        verifyNoInteractions(outboxEventRepository);
     }
 
     @ParameterizedTest
@@ -259,6 +294,7 @@ class EventServiceTest {
         verifyIngestionInteractions(EVENT_TYPE, payload);
         verify(eventRepository, never())
                 .hasMatchingPayload(anyString(), anyString());
+        verifyNoInteractions(outboxEventRepository);
     }
 
     @Test
@@ -281,6 +317,7 @@ class EventServiceTest {
         assertSame(event, result);
 
         verify(eventRepository).findById(eventId);
+        verifyNoInteractions(outboxEventRepository);
     }
 
     @Test
@@ -304,7 +341,48 @@ class EventServiceTest {
         );
 
         verify(eventRepository).findById(eventId);
+        verifyNoInteractions(outboxEventRepository);
     }
+
+    @Test
+    void propagatesExceptionWhenOutboxPersistenceFails() {
+
+        // Arrange
+        JsonNode payload = json("{\"orderId\":123}");
+
+        Event event = new Event(
+                EVENT_TYPE, payload, IDEMPOTENCY_KEY);
+
+        mockInsert(EVENT_TYPE, payload, 1);
+
+        when(eventRepository.findByIdempotencyKey(IDEMPOTENCY_KEY))
+                .thenReturn(Optional.of(event));
+
+        DataIntegrityViolationException persistenceException =
+                new DataIntegrityViolationException(
+                        "Outbox persistence failed");
+
+        when(outboxEventRepository.save(any(OutboxEvent.class)))
+                .thenThrow(persistenceException);
+
+        // Act and Assert
+        DataIntegrityViolationException exception = assertThrows(
+                DataIntegrityViolationException.class,
+                () -> eventService.ingestEvent(
+                        EVENT_TYPE, payload, IDEMPOTENCY_KEY)
+        );
+
+        assertSame(persistenceException, exception);
+
+        verifyIngestionInteractions(EVENT_TYPE, payload);
+
+        verify(outboxEventRepository, times(1))
+                .save(any(OutboxEvent.class));
+
+        verify(eventRepository, never())
+                .hasMatchingPayload(anyString(), anyString());
+    }
+
 
     // Helper methods
 

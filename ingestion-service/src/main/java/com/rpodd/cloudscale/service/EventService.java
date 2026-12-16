@@ -1,9 +1,11 @@
 package com.rpodd.cloudscale.service;
 
 import com.rpodd.cloudscale.entity.Event;
+import com.rpodd.cloudscale.entity.OutboxEvent;
 import com.rpodd.cloudscale.exception.EventNotFoundException;
 import com.rpodd.cloudscale.exception.IdempotencyConflictException;
 import com.rpodd.cloudscale.repository.EventRepository;
+import com.rpodd.cloudscale.repository.OutboxEventRepository;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import tools.jackson.databind.JsonNode;
@@ -15,9 +17,11 @@ import java.util.UUID;
 public class EventService {
 
     private final EventRepository eventRepository;
+    private final OutboxEventRepository outboxEventRepository;
 
-    public EventService(EventRepository eventRepository) {
+    public EventService(EventRepository eventRepository, OutboxEventRepository outboxEventRepository) {
         this.eventRepository = eventRepository;
+        this.outboxEventRepository = outboxEventRepository;
     }
 
     @Transactional
@@ -38,6 +42,15 @@ public class EventService {
                 ));
 
         if(insertedRows == 1){
+
+            OutboxEvent outboxEvent = new OutboxEvent(
+                    event.getId(),
+                    event.getEventType(),
+                    event.getPayload()
+            );
+
+            outboxEventRepository.save(outboxEvent);
+
             //new event created
             return new EventIngestionResult(event, true);
         }
